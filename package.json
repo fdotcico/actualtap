@@ -16,16 +16,16 @@
   "author": "Matt Farrell",
   "license": "GPL-3.0",
   "private": false,
-  "devDependencies": {
-    "nodemon": "^3.1.14"
-  },
   "scripts": {
     "start": "node src/server.js",
-    "dev": "nodemon --ignore ./data/ --ignore ./bruno/ --ignore ./test/ node src/server.js",
+    "dev": "node --watch src/server.js",
     "test": "npm run test:offline",
     "test:watch": "node --test --watch test/offline/*.test.js",
     "test:offline": "node --test test/offline/*.test.js",
     "test:integration": "node --test --test-concurrency=1 test/initialization.test.js test/transaction.test.js"
   },
-  "forkVersion": "1.1.4"
+  "allowScripts": {
+    "better-sqlite3": true
+  },
+  "forkVersion": "1.2.0"
 }

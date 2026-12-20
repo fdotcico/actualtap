@@ -6,8 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: sync-upstream
@@ -15,48 +14,88 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'fdotcico/actualtap'
+    if: github.repository == 'fdotcico/actualtap' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      fork: ${{ steps.merge.outputs.fork }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
       - name: Merge upstream while preserving fork changes
         id: merge
         run: |
           git remote add upstream https://github.com/MattFaz/actualtap.git
-          git fetch upstream main
+          git fetch --no-tags upstream main
           if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with MattFaz/actualtap at $(git rev-parse --short upstream/main)." >> "$GITHUB_STEP_SUMMARY"
             echo 'changed=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "fork=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "upstream=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git switch -c automation/sync-upstream
-          if ! git merge --no-edit upstream/main; then
-            echo 'Upstream conflicts with the fork. Resolve manually; no update was pushed.' >> "$GITHUB_STEP_SUMMARY"
-            git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+          python3 -I scripts/sync_upstream.py
+          if git diff --cached --quiet; then
+            echo 'No applicable file changes. The next merge will include this upstream history.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo 'changed=true' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v7
         if: steps.merge.outputs.changed == 'true'
         with:
           node-version: '24'
-          cache: npm
+          package-manager-cache: false
       - name: Validate the proposed update
         if: steps.merge.outputs.changed == 'true'
         run: |
+          python3 -I -m unittest discover -s scripts -p 'test_*.py'
           npm ci
           npm run test:offline
           docker build -t actualtap-oidc:upstream-check .
+  propose:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      # Only run the trusted fork's merge helper here. Never run npm, Docker
+      # or code from the proposed changes with a write token.
+      - name: Reproduce the exact tree checked by the read-only job
+        env:
+          FORK_SHA: ${{ needs.sync.outputs.fork }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream }}
+          TESTED_TREE: ${{ needs.sync.outputs.tree }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$FORK_SHA"
+          git remote add upstream https://github.com/MattFaz/actualtap.git
+          git fetch --no-tags upstream main
+          test "$(git rev-parse upstream/main)" = "$UPSTREAM_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python3 -I scripts/sync_upstream.py
+          test "$(git write-tree)" = "$TESTED_TREE"
+          git commit -m "Merge MattFaz/actualtap at $UPSTREAM_SHA"
       - name: Open or update the pull request
-        if: steps.merge.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          gh auth setup-git --hostname github.com
           git push --force-with-lease origin HEAD:refs/heads/automation/sync-upstream
           count=$(gh pr list --head automation/sync-upstream --base main --state open --json number --jq 'length')
           if [ "$count" = 0 ]; then

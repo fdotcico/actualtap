@@ -4,6 +4,19 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
+const iso = (time) => time == null ? null : new Date(time).toISOString();
+
+function failureCategory(error) {
+  switch (error?.code) {
+    case 'network-failure': return 'network';
+    case 'token-expired':
+    case 'unauthorized':
+    case 'invalid-password': return 'authentication';
+    case 'out-of-sync':
+    case 'invalid-schema': return 'budget_sync';
+    default: return 'delivery_failed';
+  }
+}
 
 class Outbox {
   constructor({ directory, budget, maxPending = 10000, retryMs = 5000, payloadDays = 7, clock = Date.now }) {
@@ -30,6 +43,7 @@ class Outbox {
           created_at INTEGER NOT NULL, completed_at INTEGER, last_error TEXT
         );
         CREATE INDEX IF NOT EXISTS requests_due ON requests(state, next_attempt);
+        CREATE INDEX IF NOT EXISTS requests_device ON requests(device, state, created_at);
       `);
       const budgetHash = hash(budget);
       const previous = this.db.prepare('SELECT value FROM metadata WHERE key = ?').get('budget');
@@ -67,11 +81,30 @@ class Outbox {
     return { ...(row.payload ? JSON.parse(row.payload).transaction : { id: row.id }), status: row.state === 'synced' ? 'synced' : 'queued' };
   }
 
+  recordRejection(device, statusCode, reason) {
+    // At most one diagnostic per authenticated device, independent of the queue.
+    const value = JSON.stringify({ at: iso(this.clock()), statusCode, reason });
+    this.db.prepare('INSERT OR REPLACE INTO metadata(key, value) VALUES (?, ?)').run('rejection:' + device, value);
+  }
+
   stats(device) {
-    const rows = this.db.prepare('SELECT state, count(*) AS count, min(created_at) AS oldest FROM requests WHERE device = ? GROUP BY state').all(device);
-    const pending = rows.find((r) => r.state === 'pending');
-    return { pending: pending?.count || 0, synced: rows.find((r) => r.state === 'synced')?.count || 0,
-      oldestPendingAt: pending ? new Date(pending.oldest).toISOString() : null };
+    const counts = this.db.prepare(`
+      SELECT count(*) FILTER (WHERE state = 'pending') AS pending,
+             count(*) FILTER (WHERE state = 'synced') AS synced,
+             max(created_at) AS lastAccepted, max(completed_at) AS lastSynced
+      FROM requests WHERE device = ?`).get(device);
+    const oldest = this.db.prepare(`
+      SELECT created_at, attempts, last_error, next_attempt FROM requests
+      WHERE device = ? AND state = 'pending' ORDER BY created_at, rowid LIMIT 1`).get(device);
+    const rejection = this.db.prepare('SELECT value FROM metadata WHERE key = ?').get('rejection:' + device);
+    return {
+      pending: counts.pending, synced: counts.synced,
+      oldestPendingAt: iso(oldest?.created_at),
+      lastAcceptedAt: iso(counts.lastAccepted), lastSyncedAt: iso(counts.lastSynced),
+      oldestPending: oldest ? { attempts: oldest.attempts, lastError: oldest.last_error,
+        retryDueAt: iso(oldest.next_attempt || null) } : null,
+      lastRejection: rejection ? JSON.parse(rejection.value) : null,
+    };
   }
 
   attach(deliver, logger) { this.deliver = deliver; this.logger = logger; }
@@ -86,11 +119,12 @@ class Outbox {
         await this.deliver(JSON.parse(row.payload));
         this.db.prepare("UPDATE requests SET state = 'synced', completed_at = ?, last_error = NULL WHERE id = ?").run(this.clock(), id);
         this.logger?.info({ transactionId: id, deliveryMs: Math.round(performance.now() - deliveryStarted) }, 'Transaction synchronized');
-      } catch {
+      } catch (error) {
+        const reason = failureCategory(error);
         const delay = Math.min(300000, this.retryMs * 2 ** Math.min(row.attempts, 16));
         this.db.prepare('UPDATE requests SET attempts = attempts + 1, next_attempt = ?, last_error = ? WHERE id = ?')
-          .run(this.clock() + delay, 'delivery_failed', id);
-        this.logger?.warn({ transactionId: id, attempts: row.attempts + 1,
+          .run(this.clock() + delay, reason, id);
+        this.logger?.warn({ transactionId: id, attempts: row.attempts + 1, reason, retryInMs: delay,
           deliveryMs: Math.round(performance.now() - deliveryStarted) }, 'Transaction remains queued; delivery will be retried');
       }
     });

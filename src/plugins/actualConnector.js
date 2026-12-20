@@ -109,7 +109,7 @@ const downloadBudget = async (syncId, encryptionPassword, logger, maxRetries, re
       }
 
       // Log the error and retry if we have attempts left
-      logger.warn(`Budget download attempt ${attempt}/${maxRetries} failed: ${err.message || err.reason || err}`);
+      logger.warn({ attempt, maxRetries }, 'Budget download failed');
 
       if (attempt < maxRetries) {
         logger.info(`Retrying in ${retryDelay}ms...`);
@@ -150,7 +150,7 @@ const actualConnector = fp(async (fastify) => {
 
   // Validate and normalize URL
   const url = validateUrl(ACTUAL_URL);
-  fastify.log.info(`Connecting to: ${url}`);
+  fastify.log.info('Connecting to Actual');
 
   // Verify server is reachable
   await verifyConnectivity(url);
@@ -186,7 +186,7 @@ const actualConnector = fp(async (fastify) => {
       await actual.shutdown();
       fastify.log.info("Actual API shut down");
     } catch (err) {
-      fastify.log.error(`Cleanup error: ${err.message}`);
+      fastify.log.error('Actual API shutdown failed');
     }
   });
 });

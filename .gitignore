@@ -1,4 +1,8 @@
 node_modules/
+__pycache__/
+*.shortcut
+*.sqlite*
+device-keys.json
 .env
 /data/*
 !/data/

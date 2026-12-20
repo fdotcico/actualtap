@@ -88,9 +88,13 @@ module.exports = async (app) => {
     if (eventId && headerKey && eventId !== headerKey) return reply.code(400).send({ error: 'eventId and Idempotency-Key must match' });
     const key = headerKey || eventId;
     const account = request.body.account.toLowerCase();
-    if (request.device.accounts && !request.device.accounts.includes(account)) return reply.code(403).send({ error: 'Account not permitted for this device' });
+    if (request.device.accounts && !request.device.accounts.includes(account)) {
+      request.rejectionReason = 'account_denied';
+      return reply.code(403).send({ error: 'Account not permitted for this device' });
+    }
     const amount = typeof request.body.amount === 'string' ? parseAmount(request.body.amount) : request.body.amount;
     if (!Number.isFinite(amount) || amount < 0 || !Number.isSafeInteger(Math.round(amount * 100))) {
+      request.rejectionReason = 'invalid_amount';
       return reply.code(400).send({ error: 'Amount must be a non-negative finite value in major currency units' });
     }
     const transaction = createTransaction(request);
@@ -102,7 +106,10 @@ module.exports = async (app) => {
     if (!existing) {
       const accounts = await app.actual.getAccounts();
       accountId = accounts.find((a) => !a.closed && a.name.toLowerCase() === account)?.id;
-      if (!accountId) return reply.code(400).send({ error: 'Invalid or closed account' });
+      if (!accountId) {
+        request.rejectionReason = 'unknown_or_closed_account';
+        return reply.code(400).send({ error: 'Invalid or closed account' });
+      }
     }
     let accepted;
     try {
@@ -110,10 +117,11 @@ module.exports = async (app) => {
         payload: { accountId, transaction, location: hasLocation ? { latitude, longitude } : null } });
     } catch (error) {
       const status = error.statusCode || 503;
+      request.rejectionReason = status === 409 ? 'idempotency_conflict' : 'storage_unavailable';
       return reply.code(status).send({ error: status === 409 ? error.message : 'Request was not accepted; check storage or retry later with the same idempotency key' });
     }
     const waitStarted = performance.now();
-    await waitBriefly(app.outbox.attempt(accepted.row.id));
+    if (accepted.row.state !== 'synced') await waitBriefly(app.outbox.attempt(accepted.row.id));
     const row = app.outbox.get(accepted.row.id);
     const queued = row.state !== 'synced';
     request.log.info({ transactionId: row.id, device: request.device.id, status: row.state, replayed: accepted.replayed,

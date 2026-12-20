@@ -3,8 +3,18 @@
 This fork retains MattFaz/actualtap functionality but supports both `ACTUAL_SESSION_TOKEN` and `ACTUAL_PASSWORD` for Actual Budget.
 If both are set, the session token takes precedence. The session token
 belongs to Actual Budget; it is not a Cloudflare service token or tunnel token.
-Upstream version remains v1.0.39 (Actual API 26.10.0); fork feature version is
-1.1.4 and is reported separately in `/health`.
+Fork 1.2.0 includes upstream v1.0.41 and Actual API 26.12.0. The `/health`
+response reports both `version` (upstream) and `forkVersion`. The current versions
+are in [package.json](package.json) and [package-lock.json](package-lock.json).
+
+## Changes in 1.2.0
+
+- Device status includes acceptance, completion, retry and rejection diagnostics.
+- A replay of an already synchronized operation returns immediately, even when
+  an unrelated transaction is waiting for Actual.
+- Merged dependency updates from upstream. The development server now uses
+  Node 24 watch mode. The production image still uses SQLite and Node 24.
+- Added checks for recurring upstream conflicts and a Docker Hub fork version tag.
 
 ## GitHub and Docker Hub setup
 
@@ -18,20 +28,34 @@ Upstream version remains v1.0.39 (Actual API 26.10.0); fork feature version is
 4. A push to main or a manual run of `Publish ActualTap OIDC to Docker Hub` on
    main tests and builds linux/amd64 (DS220+) and linux/arm64 images, then publishes:
    - `fdotcico/actualtap-oidc:latest`
+   - `fdotcico/actualtap-oidc:1.2.0` (the current fork version)
    - `fdotcico/actualtap-oidc:sha-<full-git-commit>`
-   - `fdotcico/actualtap-oidc:1.0.39-<full-git-commit>` (version follows package.json)
+   - `fdotcico/actualtap-oidc:1.0.41-<full-git-commit>` (upstream version)
 
 Upstream release tags such as `v1.0.39` refer to upstream source and do not contain
 the fork patch. The publisher therefore builds main, not those upstream tags.
 For repeatable deployment and rollback, use the image digest produced by the
-build, or a commit-specific tag, rather than `latest`.
+build or a commit-specific tag. The fork version tag follows builds of that
+version and can move when main receives maintenance changes.
 
 ## Keeping up with upstream
 
 `Propose upstream updates` runs each Monday at 06:23 UTC and can be started
 manually. It merges `MattFaz/actualtap:main`, runs offline tests and an amd64
 Docker build, then opens or updates an `automation/sync-upstream` pull request.
-It stops on conflicts or failed checks; it never replaces the fork with upstream.
+The [merge helper](scripts/sync_upstream.py) combines independent dependency
+changes by package name, keeps the fork's scripts, direct SQLite dependency and
+production lockfile fixes, and aligns lockfile version metadata. In the upstream
+publisher, pure Action version changes are listed in the job summary for review.
+The fork's publishing credentials and destinations remain independent.
+Changes to other workflows, install scripts, new dependencies or incompatible
+versions require manual review. A change with no applicable file differences
+will be included in the next merge that has file changes.
+
+The test job uses a read-only token. A fresh runner reproduces the merge from
+the same two commits, checks the Git tree against the one tested, and only then
+pushes the proposal. A change to either branch during the run requires a rerun.
+If the run fails, check the job summary and the first failing step before retrying.
 Review and merge with a merge commit, not squash/rebase, so the next run recognizes
 previous upstream merges. Publication follows a human merge into main.
 
@@ -88,9 +112,29 @@ separate. Calls without a key remain compatible but cannot deduplicate independe
 client resubmissions. A timed-out HTTP request is safe to retry only with its
 original key and payload. Retry after a date rollover keeps the original date.
 
-`GET /transactions/<id>` returns status and attempts for the authenticated device.
-`GET /status` returns its pending/synced counts and oldest pending timestamp.
-Both require `X-API-Key`. `/health` is liveness, not a guarantee of zero backlog.
+Both status endpoints require `X-API-Key`. `GET /transactions/<id>` returns
+status and attempts for the authenticated device.
+`GET /status` returns the following fields for the authenticated device.
+
+| Field | Meaning |
+| --- | --- |
+| `pending`, `synced` | Counts retained by the outbox |
+| `lastAcceptedAt`, `lastSyncedAt` | Most recent new acceptance and completion times, in UTC |
+| `oldestPendingAt`, `oldestPending` | Oldest outstanding request and its failed attempt count, error category and retry eligibility time |
+| `lastRejection` | Most recent authenticated 4xx transaction response since 1.2.0, with UTC timestamp, status code and reason |
+
+Unavailable fields are null. A later successful payment does not erase the last
+rejection. Compare timestamps to identify the latest event. A retry becomes
+eligible at `retryDueAt` and runs when the worker is available. The possible
+delivery failure categories are `network`, `authentication`, `budget_sync` and
+`delivery_failed`. Inspect the Actual session for authentication errors and
+check budget compatibility for sync errors. Already accepted entries remain queued.
+
+Rejected transaction logs distinguish missing/invalid keys, blocked peers,
+invalid input, unknown or restricted accounts and operation-key conflicts.
+Requests without valid credentials cannot be attributed to a device. A request
+blocked by Access or never sent from the phone is invisible to ActualTap.
+`/health` checks liveness and does not check the backlog.
 Monitor `/status` and the generic delivery warnings to detect expired credentials.
 
 Completed payloads are removed after seven days. Hashed operation keys,
@@ -171,9 +215,9 @@ Mount `/volume1/docker/actualtap:/data`, set `DATA_DIR=/data`, and allow 90 seco
 for graceful shutdown. Portainer supplies some secrets externally to Compose;
 do not run the file directly without reproducing its environment.
 
-Stage the image with a separate container and no published ports, verify it can
-open the real budget, then stop the staging container before starting production
-with that same data volume. Never run two instances with the same volume.
+Stage the image with a disposable data directory and no published ports.
+Never run two instances with the same volume. Verify the production volume and
+device counters after the upgrade, then check the selected image in Portainer.
 Use read-only health/status checks on production; transaction tests use only a
 disposable budget. Keep the previous Compose file and local image for rollback.
 If rolling back to the old non-queue image, first drain the queue or preserve it
@@ -181,7 +225,9 @@ for later recovery; old code cannot process queued records.
 
 ## Validation
 
-`npm test` runs offline tests, including an isolated real Actual SQLite budget,
+Use Node 24 with the build tools for `better-sqlite3`. Run `npm ci`, then
+`npm test`. Run `python3 -I -m unittest discover -s scripts -p 'test_*.py'`
+to check the upstream merge rules. `npm test` runs offline tests, including an isolated real Actual SQLite budget,
 concurrent replays, crash/WAL recovery, lost acknowledgements, deleted records,
 credential forwarding, device scopes, privacy and IP restrictions. No production
 credentials are needed. `npm run test:integration` is opt-in: set

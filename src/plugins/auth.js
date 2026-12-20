@@ -32,19 +32,40 @@ module.exports = fp(async (app) => {
   }
   if (!keys.length) throw new Error('Set API_KEY or API_KEYS');
   app.decorateRequest('device', null);
+  app.decorateRequest('rejectionReason', null);
+  app.addHook('onResponse', async (request, reply) => {
+    if (request.method !== 'POST' || request.routeOptions.url !== '/transaction' || reply.statusCode < 400) return;
+    const statusCode = reply.statusCode;
+    const reason = request.rejectionReason || (statusCode < 500 ? 'invalid_request' : 'server_error');
+    const device = request.device?.id;
+    request.log.warn({ device, statusCode, reason }, 'Transaction request rejected');
+    // Never attribute an invalid key to a device or write unauthenticated traffic to SQLite.
+    if (device && statusCode < 500) {
+      try { app.outbox.recordRejection(device, statusCode, reason); }
+      catch { request.log.warn('Could not persist rejection diagnostic'); }
+    }
+  });
   app.addHook('onRequest', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
     // Use the TCP peer, never spoofable X-Forwarded-For / CF-Connecting-IP headers.
     if (allowedIps.length && !allowedIps.includes(normalizeIp(request.socket.remoteAddress))) {
+      request.rejectionReason = 'peer_denied';
       return reply.code(403).send({ error: 'Direct access is not permitted' });
     }
     // Match the route, not an attacker-controlled query string.
     if (request.routeOptions.url === '/health') return;
     const supplied = request.headers['x-api-key'];
-    if (typeof supplied !== 'string' || supplied.length > 1024) return reply.code(401).send({ error: 'Unauthorized' });
+    if (typeof supplied !== 'string' || supplied.length > 1024) {
+      request.rejectionReason = supplied == null ? 'missing_key' : 'invalid_key';
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
     const candidate = digest(supplied);
     let match;
     for (const key of keys) if (timingSafeEqual(candidate, key.hash)) match = key;
-    if (!match) return reply.code(401).send({ error: 'Unauthorized' });
+    if (!match) {
+      request.rejectionReason = 'invalid_key';
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
     request.device = { id: match.id, accounts: match.accounts };
   });
 });
