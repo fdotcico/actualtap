@@ -6,9 +6,9 @@ RUN apk add --no-cache python3 make g++
 
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 
-RUN npm ci --omit=dev
+RUN npm ci --omit=dev --no-audit --no-fund
 
 # Stage 2: Runtime (without npm to remove CVEs in npm's dependencies)
 FROM node:24-alpine
@@ -19,6 +19,9 @@ WORKDIR /app
 COPY --from=builder /app/node_modules ./node_modules
 COPY ./src ./src
 COPY package.json ./
+
+# Exercise the compiled module in the final Alpine image on each platform.
+RUN node -e "const db = require('better-sqlite3')(':memory:'); db.prepare('SELECT 1').get(); db.close()"
 
 # Remove npm and its vulnerable dependencies (glob, tar)
 # These are only needed at build time, not runtime

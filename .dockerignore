@@ -5,3 +5,6 @@ data
 .git
 *.sqlite*
 *.env
+*.shortcut
+**/device-keys.json
+**/__pycache__
